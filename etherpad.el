@@ -746,19 +746,19 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
              when (and (vectorp val) (= (length val) 2)
                        (equal (aref val 0) "author")
                        (equal (aref val 1) etherpad--author-id))
-             return (etherpad--from-base36 (symbol-name key)))))
+             return (string-to-number (symbol-name key)))))
 
 (defun etherpad--max-attrib-num ()
   "Return highest attribute number present in the pool, or 0."
   (or (cl-loop for (key . _) in
                (and etherpad--apool (alist-get 'numToAttrib etherpad--apool))
-               maximize (etherpad--from-base36 (symbol-name key)))
+               maximize (string-to-number (symbol-name key)))
       0))
 
 (defun etherpad--apool-attrib-num-used-p (num)
   "Return non-nil if attribute number NUM is present in `etherpad--apool'."
   (and etherpad--apool
-       (alist-get (intern (etherpad--to-base36 num))
+       (alist-get (intern (number-to-string num))
                   (alist-get 'numToAttrib etherpad--apool))))
 
 (defun etherpad--resolve-attrib-num ()
@@ -782,7 +782,7 @@ to a different attribute."
   (if (etherpad--find-author-attrib-num)
       etherpad--apool
     (let* ((num (etherpad--resolve-attrib-num))
-           (key (intern (etherpad--to-base36 num)))
+           (key (intern (number-to-string num)))
            (entries (and etherpad--apool
                          (alist-get 'numToAttrib etherpad--apool))))
       `((numToAttrib
