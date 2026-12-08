@@ -3,7 +3,7 @@
 ;; Copyright © 2020 FoAM
 ;; Author: nik gaffney <nik@fo.am>
 ;; Created: 2020-08-08
-;; Version: 1.0.3
+;; Version: 1.0.4
 ;; Package-Requires: ((emacs "29.1") (websocket "1.12"))
 ;; Keywords: comm, etherpad, collaborative editing
 ;; URL: https://codeberg.org/zzkt/ethermacs
@@ -25,10 +25,13 @@
 
 (require 'url-handlers)
 (require 'url-parse)
+(require 'url-util)
 (require 'websocket)
 (require 'subr-x)
 (require 'cl-lib)
 (require 'json)
+(require 'base64)
+(require 'image)
 
 ;;; Customization
 
@@ -64,9 +67,38 @@ Set to nil to prompt at connect time."
 Indentation is added separately according to the list level."
   :type 'string :group 'etherpad)
 
+(defcustom etherpad--list-indent-width 2
+  "Number of spaces per list indentation level."
+  :type 'number :group 'etherpad)
+
 (defcustom etherpad-auto-normalize-lists t
   "When non-nil, convert list-like lines while typing."
   :type 'boolean :group 'etherpad)
+
+(defcustom etherpad-display-images t
+  "When non-nil, render Etherpad image attributes in the buffer."
+  :type 'boolean :group 'etherpad)
+
+(defcustom etherpad-display-remote-images nil
+  "When non-nil, fetch remote images referenced by a pad.
+Data-URI images are always available when `etherpad-display-images' is non-nil."
+  :type 'boolean :group 'etherpad)
+
+(defcustom etherpad-image-max-width 800
+  "Maximum displayed image width in pixels, or nil for no limit."
+  :type '(choice (const :tag "No limit" nil)
+                 (integer :tag "Pixels"))
+  :group 'etherpad)
+
+(defcustom etherpad-image-max-height nil
+  "Maximum displayed image height in pixels, or nil for no limit."
+  :type '(choice (const :tag "No limit" nil)
+                 (integer :tag "Pixels"))
+  :group 'etherpad)
+
+(defcustom etherpad-image-max-bytes 10485760
+  "Largest image source accepted, in bytes."
+  :type 'integer :group 'etherpad)
 
 (defcustom etherpad-reconnect-delay 2
   "Time (seconds) to wait before reconnecting after a disconnect.
@@ -81,8 +113,7 @@ Set to nil to disable auto-reconnect."
   :type 'number :group 'etherpad)
 
 (defcustom etherpad-connect-timeout 20
-  "Time (seconds) to wait for CLIENT_VARS after opening a connection.
-If the handshake stalls, the connection will be closed and retried.
+  "Time (seconds) without handshake data before closing the connection.
 Set to nil to disable."
   :type '(choice (const :tag "Disabled" nil)
                  (number :tag "Seconds"))
@@ -90,7 +121,7 @@ Set to nil to disable."
 
 (defcustom etherpad-ack-timeout 10
   "Time (seconds) to wait for ACCEPT_COMMIT after sending a changeset.
-If no acknowledgement arrives, the connection is closed and buffer resynced.
+If no response arrives the connection is closed and buffer resynced.
 Set to nil to disable."
   :type '(choice (const :tag "Disabled" nil)
                  (number :tag "Seconds"))
@@ -110,7 +141,7 @@ This is a workaround for an upstream Etherpad bug triggered by a series
 of rapid NEW_CHANGES. See https://github.com/ether/etherpad/pull/7773"
   :type 'boolean :group 'etherpad)
 
-(defcustom etherpad-commit-window-time 1800
+(defcustom etherpad-commit-window-time 100
   "Fixed outbound commit window time (milliseconds)."
   :type 'number :group 'etherpad)
 
@@ -122,6 +153,47 @@ of rapid NEW_CHANGES. See https://github.com/ether/etherpad/pull/7773"
     "MediumSlateBlue" "Coral" "DarkKhaki" "CadetBlue" "IndianRed")
   "Color palette for author labels (X11 names)."
   :type '(repeat string) :group 'etherpad)
+
+
+;;; Faces
+
+(defface etherpad-heading-1-face
+  '((t :inherit outline-1))
+  "Etherpad level 1 heading."
+  :group 'etherpad)
+
+(defface etherpad-heading-2-face
+  '((t :inherit outline-2))
+  "Etherpad level 2 heading."
+  :group 'etherpad)
+
+(defface etherpad-heading-3-face
+  '((t :inherit outline-3))
+  "Etherpad level 3 heading."
+  :group 'etherpad)
+
+(defface etherpad-heading-4-face
+  '((t :inherit outline-4))
+  "Etherpad level 4 heading."
+  :group 'etherpad)
+
+(defface etherpad-heading-5-face
+  '((t :inherit outline-5))
+  "Etherpad level 5 heading."
+  :group 'etherpad)
+
+(defface etherpad-heading-6-face
+  '((t :inherit outline-6))
+  "Etherpad level 6 heading."
+  :group 'etherpad)
+
+(defun etherpad--heading-face (value)
+  "Return the heading face for VALUE, or nil for an empty value."
+  (when (and (stringp value) (not (string-empty-p value)))
+    (let ((level (if (string-match "\\`[hH]?\\([1-6]\\)\\'" value)
+                     (string-to-number (match-string 1 value))
+                   1)))
+      (intern (format "etherpad-heading-%d-face" level)))))
 
 
 ;;; Buffer-local state
@@ -175,6 +247,9 @@ and ACCEPT_COMMIT can change `etherpad--base-text' to the latest server text.")
 
 (defvar etherpad--normalize-move-to nil
   "Line start to move point to after normalising a list prefix.")
+
+(defvar etherpad--image-cache (make-hash-table :test #'equal)
+  "Cache of image sources, `pending' or `failed'.")
 
 (defvar-local etherpad--untagged-local-edits nil
   "Non-nil if local edits were made before an author ID was known.")
@@ -235,6 +310,9 @@ and ACCEPT_COMMIT can change `etherpad--base-text' to the latest server text.")
 (defvar-local etherpad--connect-timer nil
   "Timer that runs when a CLIENT_VARS handshake stalls.")
 
+(defvar-local etherpad--handshake-progress nil
+  "Time of the last bytes received during the handshake.")
+
 (defun etherpad--clear-timer (timer-var)
   "Cancel and clear timer stored in TIMER-VAR."
   (when (timerp (symbol-value timer-var))
@@ -273,20 +351,49 @@ FN is skipped if the buffer is closed before timer elapses."
          (setq etherpad--resync-preserve t)
          (etherpad--close-socket etherpad--ws))))))
 
+(defun etherpad--handshake-in-progress ()
+  "Raw handshake data has arrived."
+  (when etherpad--connecting
+    (setq etherpad--handshake-progress (float-time))))
+
+(defun etherpad--handshake-filter (ws original)
+  "Return a process filter for WS that times progress, then calls ORIGINAL."
+  (lambda (process output)
+    (when (eq ws etherpad--ws)
+      (etherpad--handshake-in-progress))
+    (funcall original process output)))
+
+(defun etherpad--install-handshake-progress-filter (ws)
+  "Wrap the process filter for WS to record raw handshake progress."
+  (when-let* ((process (websocket-conn ws))
+              (original (process-filter process)))
+    (set-process-filter process
+                        (etherpad--handshake-filter ws original))))
+
+(defun etherpad--check-connect-timer ()
+  "Reschedule or close the connection based on handshake inactivity."
+  (when (and etherpad--ws etherpad--connecting)
+    (let ((idle (- (float-time) (or etherpad--handshake-progress 0))))
+      (if (< idle etherpad-connect-timeout)
+          (etherpad--run-buffer-timer
+           'etherpad--connect-timer
+           (max 0.1 (- etherpad-connect-timeout idle))
+           #'etherpad--check-connect-timer)
+        (message "etherpad: handshake stalled (no data for %ss); reconnecting"
+                 etherpad-connect-timeout)
+        (setq etherpad--connecting nil
+              etherpad--resync-preserve t)
+        (etherpad--stop-connecting-animation)
+        (etherpad--close-socket etherpad--ws)))))
+
 (defun etherpad--start-connect-timer ()
-  "Start the CLIENT_VARS handshake timeout."
+  "Start the CLIENT_VARS handshake inactivity timeout."
   (when (and etherpad-connect-timeout
              (> etherpad-connect-timeout 0))
+    (setq etherpad--handshake-progress (float-time))
     (etherpad--run-buffer-timer
      'etherpad--connect-timer etherpad-connect-timeout
-     (lambda ()
-       (when (and etherpad--ws etherpad--connecting)
-         (message "etherpad: handshake stalled for %ss; reconnecting"
-                  etherpad-connect-timeout)
-         (setq etherpad--connecting nil
-               etherpad--resync-preserve t)
-         (etherpad--stop-connecting-animation)
-         (etherpad--close-socket etherpad--ws))))))
+     #'etherpad--check-connect-timer)))
 
 (defun etherpad--cancel-ack-timer ()
   "Cancel the pending ACCEPT_COMMIT timeout."
@@ -537,6 +644,7 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
 (defun etherpad--on-open (ws)
   "Handle opening WebSocket WS (wait for OPEN frame)."
   (when (eq ws etherpad--ws)
+    (etherpad--install-handshake-progress-filter ws)
     (message "etherpad: WebSocket connected")))
 
 (defun etherpad--on-error (ws kind err)
@@ -747,8 +855,7 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
           (when preserve
             (etherpad--restore-inflight-attr-changes)
             (etherpad--tag-local-diff old-base)
-            (etherpad--refresh-author-colors)
-            (etherpad--refresh-list-display))
+            (etherpad--refresh-display))
           (setq etherpad--author-attrib-num (etherpad--find-author-attrib-num))
           (unless preserve
             (with-silent-modifications
@@ -1083,7 +1190,7 @@ PALETTE may be a vector (as decoded from JSON) or a list."
           (let ((color (etherpad--ensure-user-color
                         id (alist-get 'colorId info))))
             (unless (equal old-color color)
-              (etherpad--refresh-author-colors))))
+              (etherpad--refresh-faces))))
         (etherpad--update-header-line)))))
 
 ;; USER_LEAVE
@@ -1268,23 +1375,41 @@ returns a plist (or nil) for inserted text."
         (insert (substring text src)))
       (buffer-substring (point-min) (point-max)))))
 
+(defun etherpad--attribute-property (key)
+  "Return the text property symbol for Etherpad attribute KEY."
+  (intern (concat "etherpad-attr-" key)))
+
+(defun etherpad--attr (pos key)
+  "Return Etherpad attribute KEY at buffer position POS."
+  (pcase key
+    ("list" (get-text-property pos 'etherpad-list))
+    ("start" (get-text-property pos 'etherpad-list-start))
+    (_ (get-text-property pos (etherpad--attribute-property key)))))
+
 (defun etherpad--resolve-attrib-props (attribs)
   "Resolve pool indices ATTRIBS to text properties.
-Sets `etherpad-author' (and `face' if colors are enabled) and list attributes."
+Sets `etherpad-author', list attributes, and `etherpad-attr-KEY' for others."
   (when (and etherpad--apool attribs)
     (let ((nta (alist-get 'numToAttrib etherpad--apool))
-          (author-id nil) (list-attr nil) (list-start nil))
+          (author-id nil) (list-attr nil) (list-start nil) (generic nil))
       (cl-loop for n in attribs
                for entry = (alist-get (intern (number-to-string n)) nta)
                when (and (vectorp entry) (= (length entry) 2))
-               do (pcase (aref entry 0)
-                    ("author" (setq author-id (aref entry 1)))
-                    ("list" (setq list-attr (aref entry 1)))
-                    ("start" (setq list-start (aref entry 1)))))
-      (let ((props nil))
+               do (let ((key (aref entry 0))
+                        (value (aref entry 1)))
+                    (pcase key
+                      ("author" (setq author-id value))
+                      ("list" (setq list-attr value))
+                      ("start" (setq list-start value))
+                      (_ (setq generic
+                               (append generic
+                                       (list (etherpad--attribute-property key)
+                                             (unless (equal value "") value))))))))
+      (let ((props generic))
         (when (or list-attr list-start)
           (setq props
                 (append
+                 props
                  (when list-attr
                    (list 'etherpad-list
                          (unless (equal list-attr "") list-attr)))
@@ -1293,12 +1418,7 @@ Sets `etherpad-author' (and `face' if colors are enabled) and list attributes."
                          (unless (equal list-start "")
                            (string-to-number list-start)))))))
         (when author-id
-          (setq props (append props (list 'etherpad-author author-id)))
-          (when etherpad-author-colors
-            (when-let* ((color (alist-get author-id etherpad--user-colors
-                                          nil nil #'equal)))
-              (setq props (append props
-                                  (list 'face (list :foreground color)))))))
+          (setq props (append props (list 'etherpad-author author-id))))
         props))))
 
 (defun etherpad--apply-initial-attribs (attribs)
@@ -1325,36 +1445,9 @@ ATTRIBS is an ops string from initialAttributedText."
                   ("keep"
                    (cl-incf pos (nth 1 op)))
                   ("delete" nil)))
-              (etherpad--refresh-author-colors)
-              (etherpad--refresh-list-display)))))
+              (etherpad--refresh-display)))))
     (error (message "etherpad: failed to apply initial attribs: %s"
                     (error-message-string err)))))
-
-(defun etherpad--refresh-author-colors ()
-  "Apply or remove author face properties according to `etherpad-author-colors'.
-Only text carrying an `etherpad-author' property is touched, so faces
-installed by other modes (font-lock, etc.) are left intact."
-  (when (buffer-live-p (current-buffer))
-    (with-silent-modifications
-      (save-excursion
-        (goto-char (point-min))
-        (while (not (eobp))
-          (let* ((author (get-text-property (point) 'etherpad-author))
-                 (next (next-single-property-change (point) 'etherpad-author
-                                                    nil (point-max))))
-            (when author
-              (let ((color (and etherpad-author-colors
-                                (alist-get author etherpad--user-colors
-                                           nil nil #'equal))))
-                (if color
-                    (add-text-properties (point) next
-                                         (list 'face (list :foreground color)))
-                  (remove-text-properties (point) next '(face nil)))))
-            (goto-char next)))))))
-
-(defcustom etherpad--list-indent-width 2
-  "Number of spaces per list indentation level."
-  :type 'number :group 'etherpad)
 
 (defun etherpad--list-level (list-attr)
   "Return the indentation level encoded in LIST-ATTR."
@@ -1379,14 +1472,268 @@ installed by other modes (font-lock, etc.) are left intact."
                         ". ")
               (concat etherpad-list-bullet " ")))))
 
-(defun etherpad--refresh-list-display ()
-  "Display Etherpad lists as indented numbered or bulleted lines.
+(defun etherpad--line-heading (pos)
+  "Return the non-empty heading value at POS, or nil."
+  (let ((value (etherpad--attr pos "heading")))
+    (and (stringp value) (not (string-empty-p value)) value)))
+
+(defun etherpad--line-image (pos)
+  "Return the non-empty image source at POS, or nil."
+  (let ((value (etherpad--attr pos "img")))
+    (and (stringp value) (not (string-empty-p value)) value)))
+
+(defun etherpad--line-marker-info (pos)
+  "Return marker information for POS as (ROLE . PLIST), or nil.
+PLIST contains :list, :start, :heading and :image values."
+  (when (eq (char-after pos) ?*)
+    (let ((list-attr (get-text-property pos 'etherpad-list))
+          (start (get-text-property pos 'etherpad-list-start))
+          (heading (etherpad--line-heading pos))
+          (image (etherpad--line-image pos))
+          (lmkr (etherpad--attr pos "lmkr")))
+      (when (or list-attr heading image lmkr)
+        (cons (cond (image 'image)
+                    (heading 'heading)
+                    (list-attr 'list)
+                    (t 'marker))
+              (list :list list-attr :start start
+                    :heading heading :image image))))))
+
+(defun etherpad--line-marker-p (pos)
+  "Return non-nil when POS is an Etherpad line marker."
+  (etherpad--line-marker-info pos))
+
+(defun etherpad--line-marker-role (pos)
+  "Return the display role of the marker at POS.
+One of `image', `heading', `list', `marker', or nil."
+  (car-safe (etherpad--line-marker-info pos)))
+
+(defun etherpad--set-marker-display (bol limit value)
+  "Set Etherpad marker display VALUE on the marker at BOL, with LIMIT."
+  (add-text-properties bol limit
+                       (list 'display value
+                             'etherpad-marker-display t)))
+
+(defun etherpad--attr-property-present-p ()
+  "Return non-nil when Etherpad text properties are present."
+  (let ((properties (if etherpad-author-colors
+                        etherpad--attr-properties
+                      (remq 'etherpad-author etherpad--attr-properties))))
+    (or (cl-some (lambda (prop)
+                   (text-property-not-all
+                    (point-min) (point-max) prop nil))
+                 properties)
+        (text-property-not-all (point-min) (point-max) 'display nil))))
+
+(defun etherpad--attribute-on-p (value)
+  "Return non-nil when attribute VALUE is present."
+  (and (stringp value) (not (string-empty-p value))))
+
+(defun etherpad--format-faces-at (pos)
+  "Return inline formatting faces for buffer position POS."
+  (delq nil
+        (list
+         (and (etherpad--attribute-on-p
+               (etherpad--attr pos "bold")) 'bold)
+         (and (etherpad--attribute-on-p
+               (etherpad--attr pos "italic")) 'italic)
+         (and (etherpad--attribute-on-p
+               (etherpad--attr pos "underline")) 'underline)
+         (and (or (etherpad--attribute-on-p
+                   (etherpad--attr pos "strikethrough"))
+                  (etherpad--attribute-on-p (etherpad--attr pos "strike")))
+              '(:strike-through t))
+         (and (etherpad--attribute-on-p (etherpad--attr pos "code"))
+              'fixed-pitch))))
+
+(defun etherpad--compose-face (pos)
+  "Return the composed face specification for buffer position POS."
+  (let* ((author (get-text-property pos 'etherpad-author))
+         (color (and etherpad-author-colors author
+                     (alist-get author etherpad--user-colors nil nil #'equal)))
+         (bol (save-excursion
+                (goto-char pos)
+                (line-beginning-position)))
+         (heading (etherpad--heading-face (etherpad--line-heading bol))))
+    (delq nil
+          (append
+           (when color (list (list :foreground color)))
+           (when heading (list heading))
+           (etherpad--format-faces-at pos)))))
+
+(defconst etherpad--formatting-properties
+  '(etherpad-attr-bold
+    etherpad-attr-italic
+    etherpad-attr-underline
+    etherpad-attr-strikethrough
+    etherpad-attr-strike
+    etherpad-attr-code
+    etherpad-attr-heading)
+  "Text properties whose changes affect inline formatting faces.")
+
+(defconst etherpad--face-properties
+  (append '(etherpad-author etherpad-managed-face)
+          etherpad--formatting-properties)
+  "Text properties whose changes affect Etherpad faces.")
+
+(defconst etherpad--attr-properties
+  (append etherpad--face-properties
+          '(etherpad-list
+            etherpad-list-start
+            etherpad-attr-img
+            etherpad-attr-lmkr))
+  "Text properties managed by Etherpad display handling.")
+
+(defun etherpad--face-boundaries ()
+  "Return ascending positions where Etherpad faces may change."
+  (let ((min (point-min))
+        (max (point-max))
+        (positions (list (point-min) (point-max))))
+    (dolist (prop etherpad--face-properties)
+      (let ((pos min))
+        (while (< pos max)
+          (push pos positions)
+          (setq pos (next-single-property-change pos prop nil max)))))
+    (save-excursion
+      (goto-char min)
+      (while (< (point) max)
+        (push (line-beginning-position) positions)
+        (push (line-end-position) positions)
+        (forward-line 1)))
+    (sort (delete-dups positions) #'<)))
+
+(defun etherpad--refresh-faces ()
+  "Apply composed formatting and author faces to the buffer."
+  (when (buffer-live-p (current-buffer))
+    (with-silent-modifications
+      (let ((boundaries (etherpad--face-boundaries)))
+        (while (cdr boundaries)
+          (let* ((start (car boundaries))
+                 (end (cadr boundaries))
+                 (spec (etherpad--compose-face start)))
+            (if spec
+                (progn
+                  (put-text-property start end 'etherpad-managed-face t)
+                  (put-text-property start end 'face spec))
+              (when (get-text-property start 'etherpad-managed-face)
+                (remove-text-properties
+                 start end '(face nil etherpad-managed-face nil)))))
+          (setq boundaries (cdr boundaries)))))))
+
+(defconst etherpad--image-mime-types
+  '(("image/png" . png)
+    ("image/jpeg" . jpeg)
+    ("image/jpg" . jpeg)
+    ("image/gif" . gif)
+    ("image/webp" . webp)
+    ("image/svg+xml" . svg)
+    ("image/bmp" . bmp))
+  "Mapping of data-URI image MIME types to image types.")
+
+(defun etherpad--image-create (data type)
+  "Create an image from DATA of TYPE, honouring the size options."
+  (let ((props (delq nil
+                     (list
+                      (and (numberp etherpad-image-max-width)
+                           (> etherpad-image-max-width 0)
+                           :max-width)
+                      (and (numberp etherpad-image-max-width)
+                           (> etherpad-image-max-width 0)
+                           etherpad-image-max-width)
+                      (and (numberp etherpad-image-max-height)
+                           (> etherpad-image-max-height 0)
+                           :max-height)
+                      (and (numberp etherpad-image-max-height)
+                           (> etherpad-image-max-height 0)
+                           etherpad-image-max-height)))))
+    (condition-case nil
+        (apply #'create-image data type t props)
+      (error nil))))
+
+(defun etherpad--image-data-within-cap-p (data)
+  "Return non-nil when DATA is within `etherpad-image-max-bytes'."
+  (or (not (numberp etherpad-image-max-bytes))
+      (<= (length data) etherpad-image-max-bytes)))
+
+(defun etherpad--data-uri-image (src)
+  "Return an image from data URI SRC, or nil."
+  (when (string-match "\\`data:\\([^;,]+?\\)\\(;[^,]*\\)?," src)
+    (let* ((mime (downcase (match-string 1 src)))
+           (params (or (match-string 2 src) ""))
+           (payload (substring src (match-end 0)))
+           (type (cdr (assoc mime etherpad--image-mime-types)))
+           (data (condition-case nil
+                     (if (string-match-p "base64" params)
+                         (base64-decode-string payload)
+                       (url-unhex-string payload))
+                   (error nil))))
+      (when (and type data
+                 (etherpad--image-data-within-cap-p data))
+        (etherpad--image-create data type)))))
+
+(defun etherpad--fetch-image-async (src buffer)
+  "Fetch image SRC asynchronously and refresh BUFFER when it arrives."
+  (let ((url-show-status nil))
+    (condition-case nil
+        (url-retrieve
+         src
+         (lambda (status)
+           (let ((value 'failed))
+             (unless (plist-get status :error)
+               (condition-case nil
+                   (let* ((body-start
+                           (save-excursion
+                             (goto-char (point-min))
+                             (if (search-forward "\n\n" nil t)
+                                 (point)
+                               (point-max))))
+                          (data (buffer-substring-no-properties
+                                 body-start (point-max))))
+                     (when (etherpad--image-data-within-cap-p data)
+                       (setq value (or (etherpad--image-create data nil)
+                                       'failed))))
+                 (error (setq value 'failed))))
+             (puthash src value etherpad--image-cache)
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (etherpad--refresh-display)))))
+         nil t)
+      (error nil))))
+
+(defun etherpad--image-for (src)
+  "Return the cached image for SRC, or `pending' or `failed'."
+  (if (or (not etherpad-display-images)
+          (not (display-images-p)))
+      'failed
+    (let ((cached (gethash src etherpad--image-cache 'missing)))
+      (if (not (eq cached 'missing))
+          cached
+        (cond
+         ((string-prefix-p "data:" src)
+          (let ((image (etherpad--data-uri-image src)))
+            (puthash src (or image 'failed) etherpad--image-cache)
+            (or image 'failed)))
+         ((and (string-match-p "\\`https?://" src)
+               etherpad-display-remote-images)
+          (puthash src 'pending etherpad--image-cache)
+          (etherpad--fetch-image-async src (current-buffer))
+          'pending)
+         (t
+          (puthash src 'failed etherpad--image-cache)
+          'failed))))))
+
+(defun etherpad--image-display (src)
+  "Return a display value for image SRC."
+  (let ((value (etherpad--image-for src)))
+    (if (or (eq value 'pending) (eq value 'failed) (null value))
+        (propertize "[image]" 'face 'shadow)
+      value)))
+
+(defun etherpad--refresh-display ()
+  "Display Etherpad attributes as indented, styled or replaced lines.
 The buffer text is left unchanged."
   (when (and (buffer-live-p (current-buffer))
-             (or (text-property-not-all (point-min) (point-max)
-                                        'etherpad-list nil)
-                 (text-property-not-all (point-min) (point-max)
-                                        'display nil)))
+             (etherpad--attr-property-present-p))
     (with-silent-modifications
       (save-excursion
         (goto-char (point-min))
@@ -1395,38 +1742,48 @@ The buffer text is left unchanged."
             (let* ((bol (line-beginning-position))
                    (eol (line-end-position))
                    (limit (min (1+ bol) (point-max)))
-                   (list-attr (get-text-property bol 'etherpad-list))
-                   (start (get-text-property bol 'etherpad-list-start))
-                   (level (and list-attr
-                               (min (etherpad--list-level list-attr)
-                                    (length counters))))
-                   (numbered (and list-attr
-                                  (string-prefix-p "number" list-attr))))
-              (remove-text-properties bol limit '(display nil))
+                   (info (etherpad--line-marker-info bol))
+                   (role (car-safe info)))
+              (when (get-text-property bol 'etherpad-marker-display)
+                (remove-text-properties
+                 bol limit '(display nil etherpad-marker-display nil)))
               ;; Clear prefixes from moved markers
               (let ((pos (1+ bol)))
                 (while (< pos eol)
-                  (let ((next (next-single-property-change
-                               pos 'etherpad-list nil eol)))
-                    (when (get-text-property pos 'etherpad-list)
-                      (remove-text-properties
-                       pos (min (1+ pos) eol) '(display nil)))
-                    (setq pos (if (and next (> next pos))
-                                  next
-                                (1+ pos))))))
-              (when (and numbered (eq (char-after bol) ?*))
-                ;; start=1 resets counter for current level, otherwise increment.
-                (when (and (integerp start) (= start 1))
-                  (aset counters (1- level) 0)
-                  (when (= level 1)
-                    (aset counters 1 0)))
-                (aset counters (1- level)
-                      (1+ (or (aref counters (1- level)) 0))))
-              (when (and list-attr (eq (char-after bol) ?*))
-                (put-text-property bol limit 'display
-                                   (etherpad--list-prefix
-                                    list-attr counters))))
-            (forward-line 1)))))))
+                  (when (get-text-property pos 'etherpad-marker-display)
+                    (remove-text-properties
+                     pos (min (1+ pos) eol)
+                     '(display nil etherpad-marker-display nil)))
+                  (cl-incf pos)))
+              (pcase role
+                ('list
+                 (let* ((marker (cdr info))
+                        (list-attr (plist-get marker :list))
+                        (start (plist-get marker :start))
+                        (level (min (etherpad--list-level list-attr)
+                                    (length counters)))
+                        (numbered (string-prefix-p "number" list-attr)))
+                   (when numbered
+                     ;; start=1 resets counter for current level, otherwise increment.
+                     (when (and (integerp start) (= start 1))
+                       (aset counters (1- level) 0)
+                       (when (= level 1)
+                         (aset counters 1 0)))
+                     (aset counters (1- level)
+                           (1+ (or (aref counters (1- level)) 0))))
+                   (etherpad--set-marker-display
+                    bol limit (etherpad--list-prefix list-attr counters))))
+                ('heading
+                 (etherpad--set-marker-display bol limit ""))
+                ('image
+                 (etherpad--set-marker-display
+                  bol limit
+                  (etherpad--image-display (plist-get (cdr info) :image))))
+                ('marker nil))
+              (forward-line 1)))))
+        (etherpad--refresh-faces))))
+
+(defalias 'etherpad--refresh-list-display #'etherpad--refresh-display)
 
 (defun etherpad--pool-attrib-num (key value)
   "Return the pool number for attribute (KEY . VALUE), or nil."
@@ -1454,6 +1811,27 @@ The buffer text is left unchanged."
         (setf (alist-get 'nextNum pool) (1+ num))
         (setq etherpad--apool pool)
         num)))
+
+(defun etherpad--attrib-key-value (num)
+  "Return (KEY . VALUE) for pool number NUM, or nil."
+  (let ((entry (alist-get (intern (number-to-string num))
+                          (alist-get 'numToAttrib etherpad--apool))))
+    (when (and (vectorp entry) (= (length entry) 2))
+      (cons (aref entry 0) (aref entry 1)))))
+
+(defun etherpad--sort-attrib-nums (nums)
+  "Return NUMS sorted by their pool attribute (KEY . VALUE)."
+  (sort (delete-dups (copy-sequence nums))
+        (lambda (a b)
+          (let ((ka (etherpad--attrib-key-value a))
+                (kb (etherpad--attrib-key-value b)))
+            (cond
+             ((and ka kb)
+              (string< (concat (car ka) "\0" (cdr ka))
+                       (concat (car kb) "\0" (cdr kb))))
+             (ka t)
+             (kb nil)
+             (t (< a b)))))))
 
 (defun etherpad--list-attribs (list-attr start)
   "Return pool numbers for LIST-ATTR and START."
@@ -1561,10 +1939,15 @@ Optionally using ORIGIN-MARKER."
                                   (and (> (length content) 0)
                                        (string-suffix-p "*" content)
                                        (not (memq (char-after (1+ marker))
-                                                  '(?\s ?\t))))))))
+                                                  '(?\s ?\t)))))))
+                        (non-list-marker
+                         (and (not existing)
+                              (or (etherpad--line-heading marker)
+                                  (etherpad--line-image marker)))))
                    (bullet-convert marker content-start existing indented
                                    old-start separator
-                                   (and (not existing) emphasis))))
+                                   (or non-list-marker
+                                       (and (not existing) emphasis)))))
                 ((looking-at
                   "^\\([ \t]*\\)\\([0-9]+\\(?:[.)][0-9]+\\)*[.)]\\)[ \t]+\\(.*\\)$")
                  (let* ((marker (match-beginning 2))
@@ -1581,27 +1964,40 @@ Optionally using ORIGIN-MARKER."
           (goto-char (1+ bol)))
         converted))))
 
-(defun etherpad--relocate-list-marker ()
-  "Move a displaced list marker on the current line back to line start."
+(defun etherpad--marker-properties (pos)
+  "Return Etherpad attribute properties at POS for marker relocation."
+  (let (props)
+    (cl-loop for (key value) on (text-properties-at pos) by #'cddr
+             when (or (memq key '(etherpad-author
+                                  etherpad-list
+                                  etherpad-list-start))
+                      (and (symbolp key)
+                           (string-prefix-p "etherpad-attr-"
+                                            (symbol-name key))))
+             do (progn
+                  (push value props)
+                  (push key props)))
+    props))
+
+(defun etherpad--relocate-line-marker ()
+  "Move a displaced line marker on the current line back to line start."
   (let* ((bol (line-beginning-position))
          (eol (line-end-position))
          (pos (1+ bol)))
-    (unless (get-text-property bol 'etherpad-list)
+    (unless (etherpad--line-marker-p bol)
       (while (and (< pos eol)
                   (not (and (eq (char-after pos) ?*)
-                            (get-text-property pos 'etherpad-list))))
+                            (etherpad--line-marker-p pos))))
         (cl-incf pos))
       (when (and (< pos eol)
                  (eq (char-after pos) ?*))
-        (let ((list-attr (get-text-property pos 'etherpad-list))
-              (start (get-text-property pos 'etherpad-list-start))
+        (let ((props (etherpad--marker-properties pos))
               (point-marker (copy-marker (point))))
           (delete-region pos (1+ pos))
           (goto-char bol)
           (insert "*")
-          (add-text-properties bol (1+ bol)
-                               (list 'etherpad-list list-attr
-                                     'etherpad-list-start start))
+          (when props
+            (add-text-properties bol (1+ bol) props))
           (etherpad--tag-local-change bol (1+ bol))
           (goto-char (marker-position point-marker)))))))
 
@@ -1616,14 +2012,14 @@ When NO-CONVERT is non-nil, only displaced list markers are reapired."
     (while (and (<= (point) end-marker) (not (eobp)))
       (unless no-convert
         (etherpad--normalize-list-line point-marker))
-      (etherpad--relocate-list-marker)
+      (etherpad--relocate-line-marker)
       (forward-line 1))
     (if etherpad--normalize-move-to
         (goto-char (1+ etherpad--normalize-move-to))
       (goto-char (marker-position point-marker)))))
 
 (defun etherpad--filter-buffer-substring (beg end &optional delete)
-  "Return BEG to END with visible list prefixes included as text.
+  "Return BEG to END with rendered line markers included as text.
 Optionally, delete the region when DELETE is non-nil."
   (let ((text (buffer-substring beg end)))
     (when delete
@@ -1632,11 +2028,15 @@ Optionally, delete the region when DELETE is non-nil."
       (insert text)
       (goto-char (point-min))
       (while (not (eobp))
-        (let ((display (get-text-property (point) 'display)))
-          (when (and (stringp display)
-                     (get-text-property (point) 'etherpad-list))
-            (delete-region (point) (1+ (point)))
-            (insert display)))
+        (when (etherpad--line-marker-p (point))
+          (let ((display (get-text-property (point) 'display)))
+            (cond
+             ((stringp display)
+              (delete-region (point) (1+ (point)))
+              (insert display))
+             ((etherpad--line-image (point))
+              (delete-region (point) (1+ (point)))
+              (insert "[image]")))))
         (forward-line 1))
       (buffer-substring-no-properties (point-min) (point-max)))))
 
@@ -1651,7 +2051,8 @@ Optionally, delete the region when DELETE is non-nil."
              (start (get-text-property pos 'etherpad-list-start)))
         (when list-attr
           (push (cons (1- pos)
-                      (etherpad--list-attribs list-attr start))
+                      (etherpad--sort-attrib-nums
+                       (etherpad--list-attribs list-attr start)))
                 changes))))
     (cl-remove-duplicates (cl-sort changes #'< :key #'car)
                           :key #'car :from-end t)))
@@ -1732,7 +2133,7 @@ CHANGES is an alist of (NEW-INDEX . ATTRIBS)."
         (unless (= level new-level)
           (put-text-property bol (1+ bol) 'etherpad-list new-attr)
           (etherpad--note-pending-attr-change bol)
-          (etherpad--refresh-list-display)
+          (etherpad--refresh-display)
           (etherpad--schedule-send)
           t)))))
 
@@ -1783,7 +2184,7 @@ CHANGES is an alist of (NEW-INDEX . ATTRIBS)."
           (let ((inhibit-modification-hooks t))
             (delete-region bol (line-end-position))
             (goto-char bol)
-            (etherpad--refresh-list-display)
+            (etherpad--refresh-display)
             (etherpad--schedule-send)))
       (let ((new-attr (format "%s%d" (if numbered "number" "bullet")
                               level))
@@ -1801,7 +2202,7 @@ CHANGES is an alist of (NEW-INDEX . ATTRIBS)."
           (when numbered
             (etherpad--renumber-numbered-list
              level (1+ new-start))))
-        (etherpad--refresh-list-display)
+        (etherpad--refresh-display)
         (etherpad--schedule-send)))))
 
 (defun etherpad--ret ()
@@ -1842,13 +2243,16 @@ Falls back to `indent-for-tab-command'."
     (indent-for-tab-command))
    ((get-text-property (line-beginning-position) 'etherpad-list)
     (etherpad--change-list-level delta))
+   ((and (etherpad--line-marker-p (line-beginning-position))
+         (not (get-text-property (line-beginning-position) 'etherpad-list)))
+    nil)
    ((and convert
          (string-blank-p
           (buffer-substring-no-properties (line-beginning-position) (point))))
     (let ((inhibit-modification-hooks t))
       (unless (etherpad--normalize-list-line)
         (etherpad--make-list-item))
-      (etherpad--refresh-list-display)
+      (etherpad--refresh-display)
       (etherpad--schedule-send)))
    (t
     (indent-for-tab-command))))
@@ -2012,7 +2416,7 @@ state should stay consistent."
                (when-let* ((props (etherpad--resolve-attrib-props (nth 3 op))))
                  (add-text-properties start (point) props))
                (setq bank end)))))
-        (etherpad--refresh-list-display)))))
+        (etherpad--refresh-display)))))
 
 
 ;;; Operational transform
@@ -2220,17 +2624,40 @@ NEW-TEXT and returns an attribute number for the character."
             (cons 'ops (nreverse ops))
             (cons 'char-bank inserted)))))
 
+(defconst etherpad--line-level-attributes
+  '("lmkr" "heading" "img" "insertorder" "align" "indent")
+  "Attribute names that belong to a line marker, not inserted text.")
+
+(defun etherpad--inline-attribs-at (props)
+  "Return inline attribute (KEY . VALUE) pairs from text property plist PROPS."
+  (let ((prefix "etherpad-attr-")
+        result)
+    (cl-loop for (key value) on props by #'cddr
+             when (and (symbolp key)
+                       (string-prefix-p prefix (symbol-name key))
+                       (stringp value)
+                       (not (string-empty-p value)))
+             do (let ((name (substring (symbol-name key) (length prefix))))
+                  (unless (member name etherpad--line-level-attributes)
+                    (push (cons name value) result))))
+    (nreverse result)))
+
 (defun etherpad--local-insert-attribs (pos author-num)
   "Return attribute numbers for character at buffer POS with AUTHOR-NUM."
   (let* ((props (and (<= pos (point-max))
                      (text-properties-at pos)))
          (list-attr (plist-get props 'etherpad-list))
-         (start (plist-get props 'etherpad-list-start)))
-    (delq nil
-          (append
-           (list author-num)
-           (when list-attr
-             (etherpad--list-attribs list-attr start))))))
+         (start (plist-get props 'etherpad-list-start))
+         (inline (etherpad--inline-attribs-at props)))
+    (etherpad--sort-attrib-nums
+     (delq nil
+           (append
+            (list author-num)
+            (when list-attr
+              (etherpad--list-attribs list-attr start))
+            (mapcar (lambda (pair)
+                      (etherpad--ensure-attrib-num (car pair) (cdr pair)))
+                    inline))))))
 
 (defun etherpad--compute-pending-changeset ()
   "Return diff from base text to local buffer, or nil if unchanged."
@@ -2282,16 +2709,9 @@ before the author ID was available."
 (defun etherpad--tag-local-change (beg end)
   "Tag local text between BEG and END with the local author."
   (when (and (stringp etherpad--author-id) (< beg end))
-    (let ((color (and etherpad-author-colors
-                      (alist-get etherpad--author-id etherpad--user-colors
-                                 nil nil #'equal))))
-      (with-silent-modifications
-        (add-text-properties
-         beg end
-         (if color
-             (list 'etherpad-author etherpad--author-id
-                   'face (list :foreground color))
-           (list 'etherpad-author etherpad--author-id)))))))
+    (with-silent-modifications
+      (add-text-properties beg end
+                           (list 'etherpad-author etherpad--author-id)))))
 
 (defun etherpad--after-change (beg end _pre-len)
   "Tag the region from BEG to END and schedule a send after a local edit."
@@ -2304,7 +2724,7 @@ before the author ID was available."
       (etherpad--normalize-list-lines
        beg end (not etherpad-auto-normalize-lists)))
     (etherpad--tag-local-change beg-marker end-marker)
-    (etherpad--refresh-list-display))
+    (etherpad--refresh-display))
   ;; edit window timing
   (when (and etherpad-fixed-commit-window
              (not etherpad--connecting)
@@ -2727,7 +3147,7 @@ Available formats depend on the server, customize `etherpad-export-formats'."
   "Toggle author-based text colouring in the Etherpad buffer."
   (interactive)
   (setq etherpad-author-colors (not etherpad-author-colors))
-  (etherpad--refresh-author-colors)
+  (etherpad--refresh-faces)
   (etherpad--update-header-line)
   (message "etherpad: author colors %s"
            (if etherpad-author-colors "enabled" "disabled")))
