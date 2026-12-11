@@ -1007,6 +1007,41 @@ a different attribute."
                                   (alist-get 'nextNum etherpad--apool))
                              1)))))))
 
+(defun etherpad--changeset-attrib-nums (cs)
+  "Return the attribute numbers referenced by CS, in order of appearance."
+  (let (nums)
+    (dolist (op (alist-get 'ops cs))
+      (dolist (num (nth 3 op))
+        (cl-pushnew num nums)))
+    (nreverse nums)))
+
+(defun etherpad--prepare-for-wire (cs)
+  "Compact the changeset CS by dropping any unused local attributes.
+Return (WIRE-CS . WIRE-POOL)."
+  (let ((pool (list (cons 'numToAttrib nil) (cons 'nextNum 0)))
+        (mapping nil)
+        (next 0))
+    (dolist (num (etherpad--changeset-attrib-nums cs))
+      (let ((kv (etherpad--attrib-key-value num)))
+        (when kv
+          (setf (alist-get 'numToAttrib pool)
+                (cons (cons (intern (number-to-string next))
+                            (vector (car kv) (cdr kv)))
+                      (alist-get 'numToAttrib pool)))
+          (push (cons num next) mapping)
+          (cl-incf next))))
+    (setf (alist-get 'nextNum pool) next)
+    ;; keep author in the pool so `numToAttrib' doesn't serialize as null
+    (unless (alist-get 'numToAttrib pool)
+      (setf (alist-get 'numToAttrib pool)
+            (list (cons (intern "0")
+                        (vector "author" (or etherpad--author-id ""))))
+            (alist-get 'nextNum pool) 1))
+    (let ((cs (copy-tree cs)))
+      (setf (alist-get 'ops cs)
+            (etherpad--translate-ops (alist-get 'ops cs) mapping))
+      (cons cs pool))))
+
 ;; COLLABROOM
 
 (defun etherpad--handle-collabroom (data)
@@ -2721,17 +2756,16 @@ otherwise REVERSE decides (nil keeps CS1 insert first)."
       (let* ((oldlen-out (+ (alist-get 'old-len cs1)
                             (alist-get 'net-delta cs1)))
              (final-newlen (+ newlen
-                              (- oldlen-out oldpos)))
-             (ops (nreverse out)))
+                              (- oldlen-out oldpos))))
         ;; trailing keeps are implicit and must not be serialized
-        (while (and ops
-                    (equal (aref (car (last ops)) 0) "keep")
-                    (null (aref (car (last ops)) 3)))
-          (setq ops (butlast ops)))
+        (while (and out
+                    (equal (aref (car out) 0) "keep")
+                    (null (aref (car out) 3)))
+          (setq out (cdr out)))
         ;; assemble return alist
         `((old-len . ,oldlen-out)
           (net-delta . ,(- final-newlen oldlen-out))
-          (ops . ,(mapcar (lambda (v) (append v nil)) ops))
+          (ops . ,(mapcar (lambda (v) (append v nil)) (nreverse out)))
           (char-bank . ,bank2))))))
 
 
@@ -2978,13 +3012,15 @@ If `etherpad-fixed-commit-window' is enabled, wait until window has elapsed."
                       etherpad--pending-attr-changes
                       etherpad--pending-attr-changes nil)
                 (condition-case err
-                    (progn
+                    (let* ((prepared (etherpad--prepare-for-wire cs))
+                           (wire-cs (car prepared)))
                       (etherpad--send-changeset-wire
                        (etherpad--serialize-changeset
-                        (alist-get 'old-len cs)
-                        (alist-get 'net-delta cs)
-                        (alist-get 'ops cs)
-                        (or (alist-get 'char-bank cs) "")))
+                        (alist-get 'old-len wire-cs)
+                        (alist-get 'net-delta wire-cs)
+                        (alist-get 'ops wire-cs)
+                        (or (alist-get 'char-bank wire-cs) ""))
+                       (cdr prepared))
                       (when etherpad-fixed-commit-window
                         (setq etherpad--commit-window-opened-at nil))
                       (when (and etherpad--awaiting-ack
@@ -3002,8 +3038,8 @@ If `etherpad-fixed-commit-window' is enabled, wait until window has elapsed."
             (etherpad-fixed-commit-window
              (setq etherpad--commit-window-opened-at nil))))))
 
-(defun etherpad--send-changeset-wire (wire)
-  "Send serialized changeset WIRE as USER_CHANGES."
+(defun etherpad--send-changeset-wire (wire pool)
+  "Send serialized changeset WIRE with attribute POOL as USER_CHANGES."
   (when etherpad-debug-cs
     (message "etherpad-debug-cs: CS=%S rev=%s"
              wire (or etherpad--rev "?")))
@@ -3018,7 +3054,7 @@ If `etherpad-fixed-commit-window' is enabled, wait until window has elapsed."
      (data . ((type . "USER_CHANGES")
               (baseRev . ,(or etherpad--rev 0))
               (changeset . ,wire)
-              (apool . ,(etherpad--apool-with-author)))))))
+              (apool . ,pool))))))
 
 
 ;;; Connection lifecycle
