@@ -100,6 +100,12 @@ Data-URI images are always available when `etherpad-display-images' is non-nil."
   "Largest image source accepted, in bytes."
   :type 'integer :group 'etherpad)
 
+(defcustom etherpad-image-cache-size 64
+  "Maximum number of images kept in the decoded image cache.
+Least recently used images are evicted first. Set to nil for no limit."
+  :type '(choice (const :tag "Unlimited" nil) integer)
+  :group 'etherpad)
+
 (defcustom etherpad-reconnect-delay 2
   "Time (seconds) to wait before reconnecting after a disconnect.
 Repeated failures use exponential backoff up to `etherpad-max-reconnect-delay'.
@@ -250,6 +256,9 @@ and ACCEPT_COMMIT can change `etherpad--base-text' to the latest server text.")
 
 (defvar etherpad--image-cache (make-hash-table :test #'equal)
   "Cache of image sources, `pending' or `failed'.")
+
+(defvar etherpad--image-cache-order nil
+  "Image sources in `etherpad--image-cache', most recently used first.")
 
 (defvar-local etherpad--untagged-local-edits nil
   "Non-nil if local edits were made before an author ID was known.")
@@ -833,7 +842,6 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
           (setq etherpad--author-id user-id
                 etherpad--rev (if (numberp rev) rev 0)
                 etherpad--base-text initial
-                etherpad--apool (alist-get 'apool collab)
                 etherpad--users nil
                 etherpad--color-palette (alist-get 'colorPalette data)
                 etherpad--server-colors
@@ -856,6 +864,12 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
             (etherpad--restore-inflight-attr-changes)
             (etherpad--tag-local-diff old-base)
             (etherpad--refresh-display))
+          (if preserve
+              (let ((wire (alist-get 'apool collab)))
+                (when (and (listp wire) (alist-get 'numToAttrib wire))
+                  (setq etherpad--apool
+                        (car (etherpad--pool-merge etherpad--apool wire)))))
+            (setq etherpad--apool (alist-get 'apool collab)))
           (setq etherpad--author-attrib-num (etherpad--find-author-attrib-num))
           (unless preserve
             (with-silent-modifications
@@ -898,10 +912,73 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
        (alist-get (intern (number-to-string num))
                   (alist-get 'numToAttrib etherpad--apool))))
 
+(defun etherpad--pool-atnum (pool key value)
+  "Return the attribute number for (KEY . VALUE) in POOL, or nil."
+  (cl-loop for (num . entry) in (and pool (alist-get 'numToAttrib pool))
+           when (and (vectorp entry) (= (length entry) 2)
+                     (equal (aref entry 0) key)
+                     (equal (aref entry 1) value))
+           return (string-to-number (symbol-name num))))
+
+(defun etherpad--pool-max-num (pool)
+  "Return the highest attribute number in POOL, or 0."
+  (or (cl-loop for (num . _) in (and pool (alist-get 'numToAttrib pool))
+               maximize (string-to-number (symbol-name num)))
+      0))
+
+(defun etherpad--pool-merge (pool wire)
+  "Merge attribute pool WIRE into POOL, keeping POOL's numbering.
+Return (POOL . MAPPING), where MAPPING maps WIRE attribute numbers to POOL numbers."
+  (let* ((pool (copy-tree (or pool '((numToAttrib) (nextNum . 1)))))
+         (mapping nil)
+         (next (max 1 (or (alist-get 'nextNum pool)
+                          (1+ (etherpad--pool-max-num pool))))))
+    (dolist (entry (alist-get 'numToAttrib wire))
+      (let ((wire-num (string-to-number (symbol-name (car entry))))
+            (value (cdr entry)))
+        (when (and (vectorp value) (= (length value) 2))
+          (let ((num (or (etherpad--pool-atnum pool (aref value 0) (aref value 1))
+                         (progn
+                           (while (alist-get (intern (number-to-string next))
+                                             (alist-get 'numToAttrib pool))
+                             (cl-incf next))
+                           (setf (alist-get 'numToAttrib pool)
+                                 (cons (cons (intern (number-to-string next)) value)
+                                       (alist-get 'numToAttrib pool)))
+                           (prog1 next (cl-incf next))))))
+            (push (cons wire-num num) mapping)))))
+    (setf (alist-get 'nextNum pool)
+          (max next (or (alist-get 'nextNum pool) 1)))
+    (cons pool (nreverse mapping))))
+
+(defun etherpad--translate-ops (ops mapping)
+  "Return OPS with attribute numbers translated through MAPPING."
+  (mapcar
+   (lambda (op)
+     (let ((nums (nth 3 op)))
+       (if (null nums)
+           op
+         (list (nth 0 op) (nth 1 op) (nth 2 op)
+               (delq nil (mapcar (lambda (num) (cdr (assq num mapping))) nums))))))
+   ops))
+
+(defun etherpad--import-changeset (cs wire-pool)
+  "Translate CS from WIRE-POOL numbering into the local attribute pool.
+The local pool is extended with any attributes it doesn't already have.
+Return a copy of CS with translated attribute numbers."
+  (if (not (and cs (listp wire-pool) (alist-get 'numToAttrib wire-pool)))
+      cs
+    (let ((merged (etherpad--pool-merge etherpad--apool wire-pool)))
+      (setq etherpad--apool (car merged))
+      (let ((cs (copy-tree cs)))
+        (setf (alist-get 'ops cs)
+              (etherpad--translate-ops (alist-get 'ops cs) (cdr merged)))
+        cs))))
+
 (defun etherpad--resolve-attrib-num ()
   "Return current pool number of local author (or allocate one).
-Should never reuse a cached number that the server pool has already assigned
-to a different attribute."
+Should never reuse a cached number that the server pool has already assigned to
+a different attribute."
   (or (etherpad--find-author-attrib-num)
       (and (integerp etherpad--author-attrib-num)
            (not (etherpad--apool-attrib-num-used-p etherpad--author-attrib-num))
@@ -970,9 +1047,9 @@ Remote changes are transformed against any unacknowledged local edits."
              (cs (etherpad--parse-changeset wire))
              (new-rev (alist-get 'newRev data))
              (author (alist-get 'author data)))
-        (let ((pool (alist-get 'apool data)))
-          (when (and (listp pool) (alist-get 'numToAttrib pool))
-            (setq etherpad--apool pool)))
+        ;; The server sends a compact wire pool per changeset
+        ;; translate its attribute numbers into the local pool if needed
+        (setq cs (etherpad--import-changeset cs (alist-get 'apool data)))
         (cond
          ((and wire (not cs))
           (message "etherpad: malformed NEW_CHANGES changeset; resyncing")
@@ -1514,6 +1591,32 @@ One of `image', `heading', `list', `marker', or nil."
                        (list 'display value
                              'etherpad-marker-display t)))
 
+
+;;; Formatting properties & text faces
+
+(defconst etherpad--formatting-properties
+  '(etherpad-attr-bold
+    etherpad-attr-italic
+    etherpad-attr-underline
+    etherpad-attr-strikethrough
+    etherpad-attr-strike
+    etherpad-attr-code
+    etherpad-attr-heading)
+  "Text properties which affect inline formatting faces.")
+
+(defconst etherpad--face-properties
+  (append '(etherpad-author etherpad-managed-face)
+          etherpad--formatting-properties)
+  "Text properties which affect Etherpad faces.")
+
+(defconst etherpad--attr-properties
+  (append etherpad--face-properties
+          '(etherpad-list
+            etherpad-list-start
+            etherpad-attr-img
+            etherpad-attr-lmkr))
+  "Text properties managed by Etherpad display handling.")
+
 (defun etherpad--attr-property-present-p ()
   "Return non-nil when Etherpad text properties are present."
   (let ((properties (if etherpad-author-colors
@@ -1561,29 +1664,6 @@ One of `image', `heading', `list', `marker', or nil."
            (when heading (list heading))
            (etherpad--format-faces-at pos)))))
 
-(defconst etherpad--formatting-properties
-  '(etherpad-attr-bold
-    etherpad-attr-italic
-    etherpad-attr-underline
-    etherpad-attr-strikethrough
-    etherpad-attr-strike
-    etherpad-attr-code
-    etherpad-attr-heading)
-  "Text properties whose changes affect inline formatting faces.")
-
-(defconst etherpad--face-properties
-  (append '(etherpad-author etherpad-managed-face)
-          etherpad--formatting-properties)
-  "Text properties whose changes affect Etherpad faces.")
-
-(defconst etherpad--attr-properties
-  (append etherpad--face-properties
-          '(etherpad-list
-            etherpad-list-start
-            etherpad-attr-img
-            etherpad-attr-lmkr))
-  "Text properties managed by Etherpad display handling.")
-
 (defun etherpad--face-boundaries ()
   "Return ascending positions where Etherpad faces may change."
   (let ((min (point-min))
@@ -1619,6 +1699,9 @@ One of `image', `heading', `list', `marker', or nil."
                 (remove-text-properties
                  start end '(face nil etherpad-managed-face nil)))))
           (setq boundaries (cdr boundaries)))))))
+
+
+;;; Images
 
 (defconst etherpad--image-mime-types
   '(("image/png" . png)
@@ -1671,6 +1754,30 @@ One of `image', `heading', `list', `marker', or nil."
                  (etherpad--image-data-within-cap-p data))
         (etherpad--image-create data type)))))
 
+(defun etherpad--image-cache-trim ()
+  "Remove least recently used images beyond `etherpad-image-cache-size'."
+  (when (integerp etherpad-image-cache-size)
+    (let ((candidates (reverse etherpad--image-cache-order)))
+      (while (and candidates
+                  (> (hash-table-count etherpad--image-cache)
+                     etherpad-image-cache-size))
+        (let* ((src (pop candidates))
+               (entry (gethash src etherpad--image-cache)))
+          (when (and entry (not (eq (car entry) 'pending)))
+            (remhash src etherpad--image-cache)
+            (setq etherpad--image-cache-order
+                  (delete src etherpad--image-cache-order))))))))
+
+(defun etherpad--image-cache-set (src value)
+  "Set the cached VALUE for image SRC, keeping any existing entries intact."
+  (let ((entry (gethash src etherpad--image-cache)))
+    (if entry
+        (setcar entry value)
+      (puthash src (list value) etherpad--image-cache))
+    (setq etherpad--image-cache-order
+          (cons src (delete src etherpad--image-cache-order)))
+    (etherpad--image-cache-trim)))
+
 (defun etherpad--fetch-image-async (src buffer)
   "Fetch image SRC asynchronously and refresh BUFFER when it arrives."
   (let ((url-show-status nil))
@@ -1693,38 +1800,63 @@ One of `image', `heading', `list', `marker', or nil."
                        (setq value (or (etherpad--image-create data nil)
                                        'failed))))
                  (error (setq value 'failed))))
-             (puthash src value etherpad--image-cache)
+             (etherpad--image-cache-set src value)
              (when (buffer-live-p buffer)
                (with-current-buffer buffer
                  (etherpad--refresh-display)))))
          nil t)
       (error nil))))
 
+(defun etherpad--decode-image-now (src buffer)
+  "Decode pending data URI SRC and refresh BUFFER."
+  (let ((entry (gethash src etherpad--image-cache)))
+    (when (eq (car-safe entry) 'pending)
+      (etherpad--image-cache-set
+       src (or (etherpad--data-uri-image src) 'failed))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (etherpad--refresh-display))))))
+
+(defun etherpad--decode-image-later (src buffer)
+  "Decode data URI SRC after an idle delay and refresh BUFFER.
+Decoding can be deferred so opening a pad with large images stays responsive."
+  (run-with-idle-timer 0.1 nil #'etherpad--decode-image-now src buffer))
+
 (defun etherpad--image-for (src)
   "Return the cached image for SRC, or `pending' or `failed'."
   (if (or (not etherpad-display-images)
           (not (display-images-p)))
       'failed
-    (let ((cached (gethash src etherpad--image-cache 'missing)))
-      (if (not (eq cached 'missing))
-          cached
+    (let ((entry (gethash src etherpad--image-cache)))
+      (if entry
+          (car entry)
         (cond
          ((string-prefix-p "data:" src)
-          (let ((image (etherpad--data-uri-image src)))
-            (puthash src (or image 'failed) etherpad--image-cache)
-            (or image 'failed)))
+          (etherpad--image-cache-set src 'pending)
+          (etherpad--decode-image-later src (current-buffer))
+          'pending)
          ((and (string-match-p "\\`https?://" src)
                etherpad-display-remote-images)
-          (puthash src 'pending etherpad--image-cache)
+          (etherpad--image-cache-set src 'pending)
           (etherpad--fetch-image-async src (current-buffer))
           'pending)
          (t
-          (puthash src 'failed etherpad--image-cache)
+          (etherpad--image-cache-set src 'failed)
           'failed))))))
 
-(defun etherpad--image-display (src)
-  "Return a display value for image SRC."
-  (let ((value (etherpad--image-for src)))
+(defun etherpad--image-display (src &optional pos)
+  "Return a display value for image SRC.
+If POS is given, the resolved entry for the character at POS is cached
+to avoid re-hashing large images on every buffer refresh."
+  (let* ((state (and pos (get-text-property pos 'etherpad-image-state)))
+         (value (if (and state (eq (car state) src))
+                    (car (cdr state))
+                  (let ((resolved (etherpad--image-for src)))
+                    (when pos
+                      (when-let* ((entry (gethash src etherpad--image-cache)))
+                        (put-text-property pos (1+ pos) 'etherpad-image-state
+                                           (cons src entry))))
+                    resolved))))
     (if (or (eq value 'pending) (eq value 'failed) (null value))
         (propertize "[image]" 'face 'shadow)
       value)))
@@ -1778,7 +1910,7 @@ The buffer text is left unchanged."
                 ('image
                  (etherpad--set-marker-display
                   bol limit
-                  (etherpad--image-display (plist-get (cdr info) :image))))
+                  (etherpad--image-display (plist-get (cdr info) :image) bol)))
                 ('marker nil))
               (forward-line 1)))))
         (etherpad--refresh-faces))))
@@ -1833,14 +1965,18 @@ The buffer text is left unchanged."
              (kb nil)
              (t (< a b)))))))
 
-(defun etherpad--list-attribs (list-attr start)
-  "Return pool numbers for LIST-ATTR and START."
+(defun etherpad--list-attribs (list-attr start &optional include-start-removal)
+  "Return pool numbers for LIST-ATTR and START.
+If INCLUDE-START-REMOVAL is non-nil, a missing START is encoded as an empty
+value attribute to remove any stale server values."
   (delq nil
         (list (etherpad--ensure-attrib-num "list" list-attr)
               (etherpad--ensure-attrib-num "lmkr" "1")
-              (when (integerp start)
-                (etherpad--ensure-attrib-num
-                 "start" (number-to-string start))))))
+              (cond ((integerp start)
+                     (etherpad--ensure-attrib-num
+                      "start" (number-to-string start)))
+                    (include-start-removal
+                     (etherpad--ensure-attrib-num "start" ""))))))
 
 (defun etherpad--list-indent-level (position)
   "Return the list level for indentation before POSITION."
@@ -2052,7 +2188,7 @@ Optionally, delete the region when DELETE is non-nil."
         (when list-attr
           (push (cons (1- pos)
                       (etherpad--sort-attrib-nums
-                       (etherpad--list-attribs list-attr start)))
+                       (etherpad--list-attribs list-attr start t)))
                 changes))))
     (cl-remove-duplicates (cl-sort changes #'< :key #'car)
                           :key #'car :from-end t)))
@@ -2427,6 +2563,38 @@ state should stay consistent."
                      (vector (nth 0 op) (nth 1 op) (nth 2 op) (nth 3 op)))
                    (alist-get 'ops changeset))))
 
+(defun etherpad--attribs-contain-p (attribs key value)
+  "Return non-nil if ATTRIBS contains attribute (KEY . VALUE)."
+  (cl-some (lambda (num)
+             (let ((kv (etherpad--attrib-key-value num)))
+               (and kv (equal (car kv) key) (equal (cdr kv) value))))
+           attribs))
+
+(defun etherpad--follow-attribs (att1 att2)
+  "Return attribute changes to apply after ATT1 that also apply ATT2.
+ATT1 and ATT2 are lists of attribute pool numbers. Based on Etherpad's
+`followAttributes', i.e. start from ATT2's changes and drop any whose
+key is also changed by ATT1 with a lexically earlier or equal value."
+  (if (or (null att2) (null etherpad--apool))
+      nil
+    (if (null att1)
+        att2
+      (let (atts)
+        (dolist (num att2)
+          (let ((kv (etherpad--attrib-key-value num)))
+            (when kv
+              (setq atts (cons kv (assoc-delete-all (car kv) atts))))))
+        (dolist (num att1)
+          (let* ((kv (etherpad--attrib-key-value num))
+                 (other (and kv (assoc (car kv) atts))))
+            (when (and other
+                       (not (string< (cdr other) (cdr kv))))
+              (setq atts (assoc-delete-all (car kv) atts)))))
+        (etherpad--sort-attrib-nums
+         (delq nil (mapcar (lambda (pair)
+                             (etherpad--pool-attrib-num (car pair) (cdr pair)))
+                           atts)))))))
+
 (defun etherpad--follow (cs1 cs2 reverse)
   "Transpose changeset CS2 so it can be applied after CS1.
 
@@ -2459,7 +2627,7 @@ otherwise REVERSE decides (nil keeps CS1 insert first)."
              (setq op2 (and (< i2 n2) (aref ops2 i2))))
            (unless op1 (setq op1 (vector "" 0 0 nil)))
            (unless op2 (setq op2 (vector "" 0 0 nil))))
-         (emit (code count attribs)
+         (emit (code count lines attribs)
            (when (and code (not (equal code "")) (> count 0))
              (pcase code
                ("keep" (cl-incf oldpos count) (cl-incf newlen count))
@@ -2467,9 +2635,13 @@ otherwise REVERSE decides (nil keeps CS1 insert first)."
                ("insert" (cl-incf newlen count)))
              (let ((last (car out)))
                (if (and last (equal (aref last 0) code)
-                        (equal (aref last 3) attribs))
-                   (setf (aref last 1) (+ (aref last 1) count))
-                 (push (vector code count 0 attribs) out)))))
+                        (equal (aref last 3) attribs)
+                        ;; A multiline op ends at a line boundary
+                        ;; (ref: MergingOpAssembler)
+                        (or (> lines 0) (= (aref last 2) 0)))
+                   (setf (aref last 1) (+ (aref last 1) count)
+                         (aref last 2) (+ (aref last 2) lines))
+                 (push (vector code count lines attribs) out)))))
          (peek (bank pos len)
            (and (< pos len) (aref bank pos)))
          (consume (op count lines)
@@ -2485,22 +2657,29 @@ otherwise REVERSE decides (nil keeps CS1 insert first)."
                  (setq done t))
                 ((or (equal c1 "insert") (equal c2 "insert"))
                  (let ((which
-                        (cond ((not (equal c2 "insert")) 1)
-                              ((not (equal c1 "insert")) 2)
-                              (t
-                               (let ((f1 (peek bank1 cpos1 bank1-len))
-                                     (f2 (peek bank2 cpos2 bank2-len)))
-                                 (cond ((and (eq f1 ?\n) (not (eq f2 ?\n))) 2)
-                                       ((and (not (eq f1 ?\n)) (eq f2 ?\n)) 1)
-                                       (reverse 2)
-                                       (t 1)))))))
+                        (cond
+                         ((not (equal c2 "insert")) 1)
+                         ((not (equal c1 "insert")) 2)
+                         (t
+                          (let ((first1 (etherpad--attribs-contain-p
+                                         (aref op1 3) "insertorder" "first"))
+                                (first2 (etherpad--attribs-contain-p
+                                         (aref op2 3) "insertorder" "first"))
+                                (f1 (peek bank1 cpos1 bank1-len))
+                                (f2 (peek bank2 cpos2 bank2-len)))
+                            (cond ((and first1 (not first2)) 1)
+                                  ((and first2 (not first1)) 2)
+                                  ((and (eq f1 ?\n) (not (eq f2 ?\n))) 2)
+                                  ((and (not (eq f1 ?\n)) (eq f2 ?\n)) 1)
+                                  (reverse 2)
+                                  (t 1)))))))
                    (if (= which 1)
                        (progn
                          (cl-incf cpos1 (aref op1 1))
-                         (emit "keep" (aref op1 1) nil)
+                         (emit "keep" (aref op1 1) (aref op1 2) nil)
                          (aset op1 0 ""))
                      (cl-incf cpos2 (aref op2 1))
-                     (emit "insert" (aref op2 1) (aref op2 3))
+                     (emit "insert" (aref op2 1) (aref op2 2) (aref op2 3))
                      (aset op2 0 ""))))
                 ((equal c1 "delete")
                  (cond ((equal c2 "")
@@ -2513,38 +2692,46 @@ otherwise REVERSE decides (nil keeps CS1 insert first)."
                         (aset op2 0 ""))))
                 ((equal c2 "delete")
                  (cond ((equal c1 "")
-                        (emit "delete" (aref op2 1) (aref op2 3))
+                        (emit "delete" (aref op2 1) (aref op2 2) (aref op2 3))
                         (aset op2 0 ""))
                        ((<= (aref op2 1) (aref op1 1))
-                        (emit "delete" (aref op2 1) (aref op2 3))
+                        (emit "delete" (aref op2 1) (aref op2 2) (aref op2 3))
                         (consume op1 (aref op2 1) (aref op2 2))
                         (aset op2 0 ""))
                        (t
-                        (emit "delete" (aref op1 1) nil)
+                        (emit "delete" (aref op1 1) (aref op1 2) (aref op2 3))
                         (consume op2 (aref op1 1) (aref op1 2))
                         (aset op1 0 ""))))
                 ((equal c1 "")
-                 (emit (aref op2 0) (aref op2 1) (aref op2 3))
+                 (emit (aref op2 0) (aref op2 1) (aref op2 2) (aref op2 3))
                  (aset op2 0 ""))
                 ((equal c2 "")
                  (aset op1 0 ""))
                 (t
-                 (let ((n (min (aref op1 1) (aref op2 1))))
-                   (emit "keep" n nil)
+                 (let ((attribs (etherpad--follow-attribs
+                                 (aref op1 3) (aref op2 3))))
                    (if (<= (aref op1 1) (aref op2 1))
                        (progn
+                         (emit "keep" (aref op1 1) (aref op1 2) attribs)
                          (consume op2 (aref op1 1) (aref op1 2))
                          (aset op1 0 ""))
+                     (emit "keep" (aref op2 1) (aref op2 2) attribs)
                      (consume op1 (aref op2 1) (aref op2 2))
                      (aset op2 0 "")))))))
       (let* ((oldlen-out (+ (alist-get 'old-len cs1)
                             (alist-get 'net-delta cs1)))
              (final-newlen (+ newlen
-                              (- oldlen-out oldpos))))
+                              (- oldlen-out oldpos)))
+             (ops (nreverse out)))
+        ;; trailing keeps are implicit and must not be serialized
+        (while (and ops
+                    (equal (aref (car (last ops)) 0) "keep")
+                    (null (aref (car (last ops)) 3)))
+          (setq ops (butlast ops)))
         ;; assemble return alist
         `((old-len . ,oldlen-out)
           (net-delta . ,(- final-newlen oldlen-out))
-          (ops . ,(nreverse (mapcar (lambda (v) (append v nil)) out)))
+          (ops . ,(mapcar (lambda (v) (append v nil)) ops))
           (char-bank . ,bank2))))))
 
 
@@ -2646,8 +2833,13 @@ NEW-TEXT and returns an attribute number for the character."
   "Return attribute numbers for character at buffer POS with AUTHOR-NUM."
   (let* ((props (and (<= pos (point-max))
                      (text-properties-at pos)))
-         (list-attr (plist-get props 'etherpad-list))
-         (start (plist-get props 'etherpad-list-start))
+         (marker (and (< pos (point-max))
+                      (eq (char-after pos) ?*)
+                      (save-excursion
+                        (goto-char pos)
+                        (bolp))))
+         (list-attr (and marker (plist-get props 'etherpad-list)))
+         (start (and marker (plist-get props 'etherpad-list-start)))
          (inline (etherpad--inline-attribs-at props)))
     (etherpad--sort-attrib-nums
      (delq nil

@@ -213,7 +213,7 @@
       (should (equal '(etherpad-author "a.me")
                      (etherpad--resolve-attrib-props '(0)))))
     (let ((etherpad-author-colors t))
-      (should (equal '(etherpad-author "a.me" face (:foreground "#123456"))
+      (should (equal '(etherpad-author "a.me")
                      (etherpad--resolve-attrib-props '(0)))))
     (should-not (etherpad--resolve-attrib-props nil))
     (should-not (etherpad--resolve-attrib-props '(5)))))
@@ -289,7 +289,8 @@
     (insert "hello")
     (let ((etherpad-author-colors t))
       (etherpad--tag-local-change 1 3)
-      (should (equal '(:foreground "#123456")
+      (etherpad--refresh-faces)
+      (should (equal '((:foreground "#123456"))
                      (get-text-property 1 'face))))))
 
 (ert-deftest etherpad--tag-local-diff ()
