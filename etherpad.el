@@ -3,7 +3,7 @@
 ;; Copyright © 2020 FoAM
 ;; Author: nik gaffney <nik@fo.am>
 ;; Created: 2020-08-08
-;; Version: 1.0.4
+;; Version: 1.0.5
 ;; Package-Requires: ((emacs "29.1") (websocket "1.12"))
 ;; Keywords: comm, etherpad, collaborative editing
 ;; URL: https://codeberg.org/zzkt/ethermacs
@@ -379,6 +379,112 @@ FN is skipped if the buffer is closed before timer elapses."
     (set-process-filter process
                         (etherpad--handshake-filter ws original))))
 
+;;; Large WebSocket frames
+;;   - a pad's CLIENT_VARS includes every attribute used in the document
+;;   - websocket.el concatenates entire in-flight buffer for each chunk
+;;     (reassembly is quadratic based on the frame size)
+;;   - chunks can be buffered and sent as complete frames to the library
+;;     (reasembly is then linear)
+
+(defvar etherpad-coalesce-websocket-input t
+  "When non-nil, batch WebSocket input before the library parses it.")
+
+(defvar etherpad--ws-input-buffers (make-hash-table :test #'eq)
+  "Pending WebSocket input per connection, see `etherpad--ws-input'.")
+
+(cl-defstruct (etherpad--ws-input (:constructor etherpad--ws-input-make))
+  (chunks nil)  ;; received strings, newest first
+  (total 0)
+  (prefix ""))
+
+(defun etherpad--ws-input-add (state text)
+  "Append TEXT to the buffered WebSocket input STATE."
+  (push text (etherpad--ws-input-chunks state))
+  (cl-incf (etherpad--ws-input-total state) (length text))
+  (let ((prefix (etherpad--ws-input-prefix state)))
+    (when (< (length prefix) 16)
+      (let ((combined (concat prefix text)))
+        (setf (etherpad--ws-input-prefix state)
+              (substring combined 0 (min 16 (length combined))))))))
+
+(defun etherpad--ws-input-text (state)
+  "Return all buffered input in STATE and empty it."
+  (let ((text (apply #'concat (nreverse (etherpad--ws-input-chunks state)))))
+    (setf (etherpad--ws-input-chunks state) nil
+          (etherpad--ws-input-total state) 0
+          (etherpad--ws-input-prefix state) "")
+    text))
+
+(defun etherpad--ws-frame-size (prefix)
+  "Return the total byte length of the frame starting at PREFIX, or nil.
+PREFIX holds at most the first 16 bytes of the frame."
+  (when (>= (length prefix) 2)
+    (let* ((second (aref prefix 1))
+           (len (logand second #x7f))
+           (header-len (cond ((< len 126) 2)
+                             ((= len 126) 4)
+                             (t 10)))
+           (mask-len (if (/= 0 (logand second #x80)) 4 0)))
+      (when (>= (length prefix) header-len)
+        (+ header-len mask-len
+           (cond ((< len 126) len)
+                 ((= len 126)
+                  (+ (* 256 (aref prefix 2)) (aref prefix 3)))
+                 (t (let ((size 0))
+                      (dotimes (i 8)
+                        (setq size (+ (* size 256) (aref prefix (+ 2 i)))))
+                      size))))))))
+
+(defun etherpad--coalescing-filter (ws original)
+  "Return a process filter for WS that hands complete frames to ORIGINAL."
+  (lambda (process output)
+    (if (not (eq 'open (websocket-ready-state ws)))
+        (funcall original process output)
+      (let ((state (or (gethash ws etherpad--ws-input-buffers)
+                       (puthash ws (etherpad--ws-input-make)
+                                etherpad--ws-input-buffers))))
+        ;; A partial frame may already be held by the library.
+        (let ((inflight (websocket-inflight-input ws)))
+          (when (and inflight (> (length inflight) 0))
+            (setf (websocket-inflight-input ws) nil)
+            (setf (etherpad--ws-input-chunks state)
+                  (append (etherpad--ws-input-chunks state) (list inflight)))
+            (let ((combined (concat inflight (etherpad--ws-input-prefix state))))
+              (setf (etherpad--ws-input-prefix state)
+                    (substring combined 0 (min 16 (length combined)))))
+            (cl-incf (etherpad--ws-input-total state) (length inflight))))
+        (etherpad--ws-input-add state output)
+        (let ((more t))
+          (while (and more (eq 'open (websocket-ready-state ws)))
+            (let* ((size (etherpad--ws-frame-size
+                          (etherpad--ws-input-prefix state)))
+                   (total (etherpad--ws-input-total state)))
+              (cond
+               ((and size (>= total size))
+                (let* ((text (etherpad--ws-input-text state))
+                       (frame (substring text 0 size))
+                       (rest (substring text size)))
+                  (unless (string-empty-p rest)
+                    (etherpad--ws-input-add state rest))
+                  (funcall original process frame)))
+               ((and (null size) (> total 32))
+                (funcall original process (etherpad--ws-input-text state))
+                (setq more nil))
+               (t (setq more nil))))))
+        (when (= (etherpad--ws-input-total state) 0)
+          (remhash ws etherpad--ws-input-buffers))))))
+
+(defun etherpad--install-coalescing-filter (ws)
+  "Wrap the process filter for WS to reassemble large frames linearly."
+  (when (and etherpad-coalesce-websocket-input
+             (fboundp 'websocket-ready-state)
+             (fboundp 'websocket-inflight-input))
+    (when-let* ((process (websocket-conn ws))
+                (original (process-filter process)))
+      (set-process-filter process (etherpad--coalescing-filter ws original)))))
+
+;;; Connection check & handshake
+
 (defun etherpad--check-connect-timer ()
   "Reschedule or close the connection based on handshake inactivity."
   (when (and etherpad--ws etherpad--connecting)
@@ -470,6 +576,8 @@ FN is skipped if the buffer is closed before timer elapses."
 
 (defun etherpad--close-socket (ws)
   "Close WS, ignoring errors."
+  (when ws
+    (remhash ws etherpad--ws-input-buffers))
   (condition-case nil
       (websocket-close ws)
     (error nil)))
@@ -654,6 +762,7 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
   "Handle opening WebSocket WS (wait for OPEN frame)."
   (when (eq ws etherpad--ws)
     (etherpad--install-handshake-progress-filter ws)
+    (etherpad--install-coalescing-filter ws)
     (message "etherpad: WebSocket connected")))
 
 (defun etherpad--on-error (ws kind err)
@@ -667,6 +776,7 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
   "Handle closing WebSocket WS, reconnect with backoff."
   (when (eq ws etherpad--ws)
     (message "etherpad: WebSocket disconnected")
+    (remhash ws etherpad--ws-input-buffers)
     (etherpad--cancel-timers)
     (setq etherpad--ws nil
           etherpad--connecting nil)
@@ -928,7 +1038,8 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
 
 (defun etherpad--pool-merge (pool wire)
   "Merge attribute pool WIRE into POOL, keeping POOL's numbering.
-Return (POOL . MAPPING), where MAPPING maps WIRE attribute numbers to POOL numbers."
+Return (POOL . MAPPING), where MAPPING maps WIRE attribute numbers to the
+corresponding POOL numbers."
   (let* ((pool (copy-tree (or pool '((numToAttrib) (nextNum . 1)))))
          (mapping nil)
          (next (max 1 (or (alist-get 'nextNum pool)
