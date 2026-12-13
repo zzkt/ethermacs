@@ -48,6 +48,45 @@
   (should-error (etherpad--parse-pad-url "ftp://example.org/p/test")
                 :type 'error))
 
+(ert-deftest etherpad--parse-pad-url-keeps-path-prefix ()
+  (should (equal (cons "https://example.org/etherpad" "example-pad")
+                 (etherpad--parse-pad-url
+                  "https://example.org/etherpad/p/example-pad"))))
+
+(ert-deftest etherpad--parse-pad-url-prefix-with-trailing-slash ()
+  (should (equal (cons "https://example.org/etherpad" "example-pad")
+                 (etherpad--parse-pad-url
+                  "https://example.org/etherpad/p/example-pad/"))))
+
+(ert-deftest etherpad--parse-pad-url-path-prefix-with-port-and-params ()
+  (should (equal (cons "http://example.org:8080/etherpad" "foo")
+                 (etherpad--parse-pad-url
+                  "http://example.org:8080/etherpad/p/foo/?x=1#frag"))))
+
+(ert-deftest etherpad--parse-pad-url-accepts-redirecting-url ()
+  (should (equal (cons "https://pad.example.org" "short-name")
+                 (etherpad--parse-pad-url
+                  "https://pad.example.org/short-name"))))
+
+(ert-deftest etherpad--parse-pad-url-decodes-pad-id ()
+  (should (equal (cons "https://pad.example.org" "my pad")
+                 (etherpad--parse-pad-url
+                  "https://pad.example.org/p/my%20pad"))))
+
+(ert-deftest etherpad--parse-pad-url-requires-pad-id ()
+  (should-error (etherpad--parse-pad-url "https://pad.example.org")
+                :type 'user-error)
+  (should-error (etherpad--parse-pad-url "https://pad.example.org/")
+                :type 'user-error))
+
+(ert-deftest etherpad--parse-pad-url-requires-host ()
+  (should-error (etherpad--parse-pad-url "https:///p/test")
+                :type 'user-error))
+
+(ert-deftest etherpad--pad-url-encodes-pad-id ()
+  (should (equal "https://pad.example.org/p/my%20pad"
+                 (etherpad--pad-url "https://pad.example.org/" "my pad"))))
+
 (ert-deftest etherpad--ws-url-https ()
   (should (equal
            "wss://pad.example.org/socket.io/?EIO=4&transport=websocket"
@@ -57,6 +96,16 @@
   (should (equal
            "ws://example.org/socket.io/?EIO=4&transport=websocket"
            (etherpad--ws-url "http://example.org"))))
+
+(ert-deftest etherpad--ws-url-subpath ()
+  (should (equal
+           "wss://example.org/etherpad/socket.io/?EIO=4&transport=websocket"
+           (etherpad--ws-url "https://example.org/etherpad"))))
+
+(ert-deftest etherpad--ws-url-trailing-slash ()
+  (should (equal
+           "wss://example.org/etherpad/socket.io/?EIO=4&transport=websocket"
+           (etherpad--ws-url "https://example.org/etherpad/"))))
 
 
 ;;; Colours

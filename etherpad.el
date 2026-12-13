@@ -3,7 +3,7 @@
 ;; Copyright © 2020 FoAM
 ;; Author: nik gaffney <nik@fo.am>
 ;; Created: 2020-08-08
-;; Version: 1.0.5
+;; Version: 1.0.6
 ;; Package-Requires: ((emacs "29.1") (websocket "1.12"))
 ;; Keywords: comm, etherpad, collaborative editing
 ;; URL: https://codeberg.org/zzkt/ethermacs
@@ -643,21 +643,34 @@ PREFIX holds at most the first 16 bytes of the frame."
 
 (defun etherpad--parse-pad-url (url)
   "Parse URL into a (SERVER-BASE . PAD-ID) pair."
-  (let* ((parsed (url-generic-parse-url url))
+  (when etherpad-debug
+    (message "etherpad-debug: parsing pad url from %S" url))
+  (let* ((parsed (url-generic-parse-url (string-trim url)))
          (scheme (url-type parsed))
          (host (url-host parsed))
-         (port (url-port parsed))
-         (path (url-filename parsed))
-         (clean-path (if (string-match "[?#]" path)
-                         (substring path 0 (match-beginning 0))
-                       path)))
+         (segments (split-string
+                    (car (split-string (or (url-filename parsed) "") "[?#]"))
+                    "/+" t))
+         (n (length segments))
+         (pad-id (and (> n 0) (url-unhex-string (nth (1- n) segments))))
+         (prefix (and (> n 2)
+                      (equal (nth (- n 2) segments) "p")
+                      (concat "/" (string-join (cl-subseq segments 0 (- n 2))
+                                               "/")))))
+    (when etherpad-debug
+      (message "etherpad-debug: parsed components: %S %S %S %S"
+               scheme host segments pad-id))
     (unless (member scheme '("http" "https"))
-      (error "URL must be http or https"))
-    (let ((pad-id (car (last (split-string clean-path "/+" t)))))
-      (cons (if (= port (if (equal scheme "https") 443 80))
-                (format "%s://%s" scheme host)
-              (format "%s://%s:%d" scheme host port))
-            pad-id))))
+      (user-error "Etherpad URL must be http or https"))
+    (setf (url-filename parsed) (or prefix "")
+          (url-target parsed) nil)
+    (cons (url-recreate-url parsed) pad-id)))
+
+(defun etherpad--pad-url (server pad-id)
+  "Return the URL of pad PAD-ID on SERVER."
+  (concat (string-trim-right server "/")
+          "/p/"
+          (url-hexify-string pad-id)))
 
 
 ;;; Connection animation
@@ -698,10 +711,14 @@ PREFIX holds at most the first 16 bytes of the frame."
 
 (defun etherpad--ws-url (base)
   "Build the Socket.IO WebSocket URL from BASE."
-  (concat (if (string-prefix-p "https://" base)
-              (concat "wss://" (substring base 8))
-            (concat "ws://" (substring base 7)))
-          "/socket.io/?EIO=4&transport=websocket"))
+  (when etherpad-debug
+    (message "etherpad-debug: opening WebSocket at %S" base))
+  (let ((parsed (url-generic-parse-url (string-trim-right base "/"))))
+    (setf (url-type parsed) (if (equal (url-type parsed) "https") "wss" "ws")
+          (url-filename parsed)
+          (concat (or (url-filename parsed) "")
+                  "/socket.io/?EIO=4&transport=websocket"))
+    (url-recreate-url parsed)))
 
 (defun etherpad--send-eio-text (text)
   "Send raw TEXT via WebSocket.
@@ -729,7 +746,7 @@ Does nothing if auto-reconnect is disabled, or a reconnect is pending."
            (delay (min (float etherpad-max-reconnect-delay)
                        (* (float etherpad-reconnect-delay)
                           (expt 2 attempts))))
-           (url (format "%s/p/%s" etherpad--server-url etherpad--pad-id))
+           (url (etherpad--pad-url etherpad--server-url etherpad--pad-id))
            (name etherpad--author-name))
       (setq etherpad--reconnect-attempts (1+ attempts))
       (etherpad--set-status-header-line
@@ -3173,18 +3190,36 @@ If `etherpad-fixed-commit-window' is enabled, wait until window has elapsed."
 (defconst etherpad--token-regexp
   "^\\(?:#HttpOnly_\\)?[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[0-9]+\ttoken\t\\([^\t\r\n]+\\)$")
 
+(defun etherpad--resolve-pad-url (url)
+  "Return URL after following any HTTP redirects, falling back to URL.
+Redirects can change the pad ID, the canonical URL is used to connect.
+Uses curl. see `etherpad--fetch-token'."
+  (condition-case nil
+      (let ((effective
+             (with-temp-buffer
+               (when (eq 0 (call-process
+                            "curl" nil t nil
+                            "-s" "-L" "-o" "/dev/null"
+                            "-w" "%{url_effective}"
+                            "--connect-timeout" "3" "--max-time" "5"
+                            url))
+                 (string-trim (buffer-string))))))
+        (if (and effective (string-match-p "\\`https?://" effective))
+            effective
+          url))
+    (error url)))
+
 (defun etherpad--fetch-token (server-url pad-id)
   "Return author token for SERVER-URL and PAD-ID, or nil.
-Fetches the pad using curl and extracts the `token' cookie."
+Fetches and extracts the `token' cookie using curl, following any redirects."
   (let ((cookie-file (make-temp-file "etherpad-cookies")))
     (unwind-protect
         (let ((status (condition-case nil
                           (call-process
-                           "curl" nil nil nil "-s"
+                           "curl" nil nil nil "-s" "-L"
                            "--connect-timeout" "3" "--max-time" "5"
                            "-c" cookie-file
-                           (format "%s/p/%s"
-                                   (string-trim-right server-url "/") pad-id))
+                           (etherpad--pad-url server-url pad-id))
                         (error nil))))
           (when (and (integerp status) (zerop status)
                      (file-exists-p cookie-file))
@@ -3198,10 +3233,11 @@ Fetches the pad using curl and extracts the `token' cookie."
 
 ;;;###autoload
 (defun etherpad-connect (pad-url)
-  "Connect to the Etherpad pad at PAD-URL.
+  "Connect to the Etherpad pad at PAD-URL (following any redirects).
 Prompts for an author name if `etherpad-author-name' is nil."
-  (interactive (list (read-string "Etherpad URL: "
-                                  etherpad-default-server nil nil t)))
+  (interactive (list (etherpad--resolve-pad-url
+                      (read-string "Etherpad URL: "
+                                   etherpad-default-server nil nil t))))
   (let* ((parsed (etherpad--parse-pad-url pad-url))
          (server (car parsed))
          (pad-id (cdr parsed))
@@ -3316,9 +3352,7 @@ otherwise include author colours and a trailing newline."
 (defun etherpad--users-content (users)
   "Return formatted buffer contents for USERS display."
   (let ((url (and etherpad--server-url etherpad--pad-id
-                  (format "%s/p/%s"
-                          (string-trim-right etherpad--server-url "/")
-                          etherpad--pad-id))))
+                  (etherpad--pad-url etherpad--server-url etherpad--pad-id))))
     (format "Connected users on %s\n\n%s\nrev=%d  total: %d\n"
             (or url "?")
             (mapconcat (lambda (user)
@@ -3421,7 +3455,7 @@ If BUFFER is true, show users in a buffer, otherwise use the minibuffer."
   (when (and etherpad--server-url
              etherpad--pad-id
              (buffer-live-p (current-buffer)))
-    (let ((pad-url (format "%s/p/%s" etherpad--server-url etherpad--pad-id))
+    (let ((pad-url (etherpad--pad-url etherpad--server-url etherpad--pad-id))
           (name etherpad--author-name))
       (etherpad-disconnect)
       (setq etherpad--user-disconnected nil
@@ -3451,9 +3485,8 @@ If BUFFER is true, show users in a buffer, otherwise use the minibuffer."
     (user-error "No Etherpad pad to export"))
   (unless (member export-format etherpad-export-formats)
     (user-error "Unsupported export format: %s" export-format))
-  (format "%s/p/%s/export/%s"
-          (string-trim-right etherpad--server-url "/")
-          etherpad--pad-id
+  (format "%s/export/%s"
+          (etherpad--pad-url etherpad--server-url etherpad--pad-id)
           export-format))
 
 (defun etherpad-export (filename &optional export-format)
